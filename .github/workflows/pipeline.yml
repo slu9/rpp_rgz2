@@ -1,0 +1,83 @@
+name: pipeline
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - run: ruff check .
+
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
+      DB_HOST: localhost
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - run: python -m scripts.create_schema
+      - run: python -m pytest
+
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: docker build -t transport-orders .
+
+  deploy:
+    if: github.event_name == 'push'
+    needs: [lint, test, build]
+    runs-on: ubuntu-latest
+    env:
+      POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v5
+      - run: docker compose up -d --build
+      # smoke-тест: ждём /health, создаём заказ и выполняем действие accept
+      - run: |
+          for i in $(seq 1 30); do
+            if curl -sf http://localhost:8000/health; then break; fi
+            sleep 2
+          done
+          CODE=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:8000/health)
+          echo "health: $CODE"
+          test "$CODE" = "200"
+
+          ID=$(curl -sf -X POST http://localhost:8000/api/v1/transport-orders \
+            -H "Content-Type: application/json" -H "X-Role: customer" -H "X-Actor: smoke" \
+            -d '{"customer_name":"Smoke","cargo_description":"Test","weight_kg":"100",
+                 "max_price":"10000","pickup_address":"A","delivery_address":"B",
+                 "pickup_date":"2026-12-30"}' | jq -r .id)
+
+          STATUS=$(curl -sf -X POST "http://localhost:8000/api/v1/transport-orders/$ID/actions/accept" \
+            -H "Content-Type: application/json" -H "X-Role: dispatcher" -H "X-Actor: smoke" \
+            -d '{}' | jq -r .status)
+          echo "status: $STATUS"
+          test "$STATUS" = "accepted"
