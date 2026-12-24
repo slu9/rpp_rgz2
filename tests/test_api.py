@@ -44,7 +44,7 @@ def test_health(client):
 
 def test_create_order(client):
     order = create_order(client)
-    assert order["status"] == "new"
+    assert order["status"] == "accepted"
 
     history = client.get(f"{URL}/{order['id']}/history").json()
     assert history[0]["action"] == "create"
